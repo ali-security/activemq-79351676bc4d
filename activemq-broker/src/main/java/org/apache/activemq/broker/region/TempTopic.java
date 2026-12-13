@@ -16,6 +16,7 @@
  */
 package org.apache.activemq.broker.region;
 
+import javax.jms.InvalidDestinationException;
 import org.apache.activemq.broker.BrokerService;
 import org.apache.activemq.broker.ConnectionContext;
 import org.apache.activemq.command.ActiveMQDestination;
@@ -30,8 +31,11 @@ import org.apache.activemq.thread.TaskRunnerFactory;
  * 
  * 
  */
-public class TempTopic  extends Topic  implements Task{
+public class TempTopic extends Topic implements Task, TempDestination {
+
     private final ActiveMQTempDestination tempDest;
+    private boolean allowTempDestinationStealing = false;
+
     /**
      * @param brokerService
      * @param destination
@@ -50,6 +54,11 @@ public class TempTopic  extends Topic  implements Task{
     }
     
     public void addSubscription(ConnectionContext context, Subscription sub) throws Exception {
+        final String connectionId = sub.getConsumerInfo().getConsumerId().getConnectionId();
+        if (!isAllowTempDestinationStealing() && !tempDest.getConnectionId().equals(connectionId)) {
+            throw new InvalidDestinationException("Subscribing to a temporary topic created by another connection is not permitted");
+        }
+
         // Only consumers on the same connection can consume from
         // the temporary destination
         // However, we could have failed over - and we do this
@@ -66,8 +75,31 @@ public class TempTopic  extends Topic  implements Task{
             }
         }
         super.addSubscription(context, sub);
-    } 
-    
+    }
+
+    @Override
+    public void removeSubscription(ConnectionContext context, Subscription sub, long lastDeliveredSequenceId) throws Exception {
+        // A subscription refused by addSubscription (for example a consumer of another
+        // connection, or a wildcard consumer matching this temporary topic) was never
+        // added, so there is nothing to clean up and the consumer statistics of this
+        // temporary topic must not be decremented for it
+        if (!getConsumers().contains(sub)) {
+            LOG.debug("{} ignoring removal of subscription that was never added: {}", this, sub);
+            return;
+        }
+        super.removeSubscription(context, sub, lastDeliveredSequenceId);
+    }
+
     public void initialize() {
+    }
+
+    @Override
+    public boolean isAllowTempDestinationStealing() {
+        return allowTempDestinationStealing;
+    }
+
+    @Override
+    public void setAllowTempDestinationStealing(boolean allowTempDestinationStealing) {
+        this.allowTempDestinationStealing = allowTempDestinationStealing;
     }
 }
