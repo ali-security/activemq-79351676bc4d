@@ -107,6 +107,7 @@ import org.apache.activemq.transport.Transport;
 import org.apache.activemq.transport.TransportDisposedIOException;
 import org.apache.activemq.util.IntrospectionSupport;
 import org.apache.activemq.util.MarshallingSupport;
+import org.apache.activemq.util.MarshallingValidationUtils;
 import org.apache.activemq.util.NetworkBridgeUtils;
 import org.apache.activemq.util.SubscriptionKey;
 import org.slf4j.Logger;
@@ -227,6 +228,9 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
                 }
             }
         });
+        // Reject a WireFormatInfo with marshalled properties that declare sizes the received
+        // data can't back before the transport unmarshals them during the negotiation
+        WireFormatInfoValidationListener.install(this.transport);
         connected = true;
     }
 
@@ -583,6 +587,9 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
 
     @Override
     public Response processMessage(Message messageSend) throws Exception {
+        // Reject messages with marshalled properties or a marshalled body that declare
+        // sizes the received data can't back before anything in the broker unmarshals them
+        MarshallingValidationUtils.validateMessage(messageSend);
         ProducerId producerId = messageSend.getProducerId();
         ProducerBrokerExchange producerExchange = getProducerBrokerExchange(producerId);
         if (producerExchange.canDispatch(messageSend)) {
