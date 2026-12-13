@@ -172,6 +172,10 @@ public class Activator implements BundleActivator, SynchronousBundleListener, Ob
 
     @Override
     public Object create(String path) throws IllegalAccessException, InstantiationException, IOException, ClassNotFoundException {
+        // The path is the FactoryFinder configured directory with the key
+        // appended, so validate the key does not escape that directory
+        validatePath(path);
+
         Class<?> clazz = serviceCache.get(path);
         if (clazz == null) {
             StringBuffer warnings = new StringBuffer();
@@ -223,6 +227,19 @@ public class Activator implements BundleActivator, SynchronousBundleListener, Ob
 
     private void debug(Object msg) {
         LOG.debug(msg.toString());
+    }
+
+    private static void validatePath(String path) throws InstantiationException {
+        // Service paths only use forward slashes so a backslash can only come from the key
+        if (path.indexOf('\\') >= 0) {
+            throw new InstantiationException("Provided key may not contain path separators");
+        }
+        // Do not allow relative ".." sections which would escape the configured directory
+        for (String segment : path.split("/")) {
+            if ("..".equals(segment)) {
+                throw new InstantiationException("Provided key escapes the FactoryFinder configured directory");
+            }
+        }
     }
 
     private Properties loadProperties(URL resource) throws IOException {
