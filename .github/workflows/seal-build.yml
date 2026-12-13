@@ -1,0 +1,231 @@
+# Sealed-libraries build for org.apache.activemq:activemq-broker 5.14.3.
+# Upstream ActiveMQ 5.14.x has no GitHub Actions CI; this workflow reproduces the
+# release build (Maven 3.3.9 + JDK 8u112 -- the release jar's Build-Jdk is
+# 1.8.0_112 -- with -source/-target 1.7 from the parent pom) and runs the
+# project's own surefire suites.
+#
+# Why exactly 8u112 (Zulu) and not a current JDK 8: the project's test keystores
+# hold self-signed MD5withRSA certs (2012), and the TLS stack rewrite in 8u261+
+# rejects them ("internal_error"), negotiates TLSv1.3 that 5.14.3's NIO SSL
+# transport predates ("socket closed"), and drops MQTT NIO+SSL peers. Only the CA
+# trust store is taken from a current JDK 8, so Maven can reach Central.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  MAVEN_VERSION: 3.3.9
+  MAVEN_OPTS: -Xmx2g -Duser.name=cshannon
+  MVN_FLAGS: -B -V -e -fae -Drat.skip=true -Dfindbugs.skip=true -Dmaven.javadoc.skip=true -Dgpg.skip=true
+
+jobs:
+  broker:
+    name: activemq-broker (build + tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record the runner's preinstalled current JDK 8 (CA trust store donor)
+        shell: bash
+        run: echo "CACERTS_DONOR=$JAVA_HOME_8_X64/jre/lib/security/cacerts" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 8u112 (release Build-Jdk)
+        id: jdk-release
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "8.0.112"
+          cache: maven
+
+      - name: Give JDK 8u112 a current CA trust store
+        shell: bash
+        run: |
+          # 8u112's 2016 cacerts cannot validate Maven Central's current chain;
+          # copy the trust store of the runner image's preinstalled current JDK 8.
+          cp "$CACERTS_DONOR" "$JAVA_HOME/jre/lib/security/cacerts"
+          java -version
+
+      - name: Cache Maven ${{ env.MAVEN_VERSION }}
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-tools/maven
+          key: maven-${{ env.MAVEN_VERSION }}-${{ runner.os }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/seal-tools/maven
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz \
+            | tar -xz --strip-components=1 -C ~/seal-tools/maven
+
+      - name: Add Maven to PATH
+        run: echo "$HOME/seal-tools/maven/bin" >> "$GITHUB_PATH"
+
+      - name: Build activemq-broker and run tests
+        shell: bash
+        run: |
+          set -eo pipefail
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn $MVN_FLAGS -pl activemq-broker -am -Dtest='${{ inputs.test-filter }}' -DfailIfNoTests=false clean package
+          else
+            mvn $MVN_FLAGS -pl activemq-broker -am clean package
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: python3 .github/workflows/seal-test-summary.py activemq-client activemq-openwire-legacy activemq-jaas activemq-broker
+
+      - name: Upload activemq-broker jars
+        uses: actions/upload-artifact@v4
+        with:
+          name: activemq-broker-jars
+          path: |
+            activemq-broker/target/activemq-broker-5.14.3.jar
+            activemq-broker/target/activemq-broker-5.14.3-tests.jar
+          if-no-files-found: error
+
+  unit-tests:
+    # activemq-broker's own src/test holds only a handful of classes; the broker is
+    # exercised by activemq-unit-tests. The full module (1300+ classes) takes many
+    # hours, so this job runs upstream's own "activemq.tests=smoke" list plus every
+    # existing activemq-unit-tests class on the paths the later CVE patches touch.
+    name: activemq-unit-tests (broker coverage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record the runner's preinstalled current JDK 8 (CA trust store donor)
+        shell: bash
+        run: echo "CACERTS_DONOR=$JAVA_HOME_8_X64/jre/lib/security/cacerts" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 8u112 (release Build-Jdk)
+        id: jdk-release
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "8.0.112"
+          cache: maven
+
+      - name: Give JDK 8u112 a current CA trust store
+        shell: bash
+        run: |
+          # 8u112's 2016 cacerts cannot validate Maven Central's current chain;
+          # copy the trust store of the runner image's preinstalled current JDK 8.
+          cp "$CACERTS_DONOR" "$JAVA_HOME/jre/lib/security/cacerts"
+          java -version
+
+      - name: Cache Maven ${{ env.MAVEN_VERSION }}
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-tools/maven
+          key: maven-${{ env.MAVEN_VERSION }}-${{ runner.os }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/seal-tools/maven
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz \
+            | tar -xz --strip-components=1 -C ~/seal-tools/maven
+
+      - name: Add Maven to PATH
+        run: echo "$HOME/seal-tools/maven/bin" >> "$GITHUB_PATH"
+
+      - name: Run broker coverage tests in activemq-unit-tests
+        shell: bash
+        run: |
+          set -eo pipefail
+          # Patched-path classes (CVE patch targets that exist at 5.14.3)
+          PATCHED="JmsTempDestinationTest,AdvisoryTests,BrokerServiceTest,XARecoveryBrokerTest,MBeanTest,SecureDLQTest"
+          PATCHED="$PATCHED,ActiveMQMapMessageTest,ActiveMQMessageTest,ActiveMQObjectMessageTest,ActiveMQStreamMessageTest,ActiveMQTextMessageTest"
+          PATCHED="$PATCHED,JmxCreateNCTest,DurableSyncNetworkBridgeTest,DurableSyncNetworkBridgeAuthTest,SimpleSecurityBrokerSystemTest"
+          PATCHED="$PATCHED,AutoNIOSslTransportBrokerTest,AutoSslTransportBrokerTest,NIOSSLBasicTest,NIOSSLTransportBrokerTest,SslTransportBrokerTest"
+          PATCHED="$PATCHED,RequestReplyNoAdvisoryNetworkTest,TwoSecureBrokerRequestReplyTest,TwoBrokerTempQueueAdvisoryTest,FailedSubscriptionCleanupTest,RemoveSubscriptionClientIdTest,TransportConnectionStateValidationTest"
+          # Upstream's activemq.tests=smoke include list (activemq-unit-tests/pom.xml)
+          SMOKE="JMSConsumerTest,BrokerTest,JmsQueueSendReceiveTest,JmsTopicRequestReplyTest,AdvisoryJmxTest,VirtualTopicPubSubTest"
+          SMOKE="$SMOKE,RedeliveryPluginTest,AMQ3014Test,AMQ3678Test,AMQ4222Test,AMQ4899Test,ActiveMQDestinationTest,XAConnectionFactoryTest"
+          SMOKE="$SMOKE,JDBCStoreOrderTest,KahaDBPersistenceAdapterTest,FailoverUriTest,TransactionRollbackOrderTest,StaticNetworkTest"
+          SMOKE="$SMOKE,QueueBrowsingLimitTest,DurableSubscriptionActivationTest"
+          TESTS="${{ inputs.test-filter }}"
+          if [ -z "$TESTS" ]; then TESTS="$PATCHED,$SMOKE"; fi
+          # One reactor build up to activemq-unit-tests; -Dtest selects the same class
+          # names in every module (dependency modules run any class of that name too).
+          mvn $MVN_FLAGS -pl activemq-unit-tests -am -Dtest="$TESTS" -DfailIfNoTests=false clean package
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: python3 .github/workflows/seal-test-summary.py activemq-*
+
+  protocol-tests:
+    # The later CVE patches also touch broker-facing test classes of the STOMP, MQTT
+    # and AMQP transports (each runs an embedded activemq-broker). Run every one of
+    # those classes that exists at 5.14.3.
+    name: stomp/mqtt/amqp (patched-path broker tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Record the runner's preinstalled current JDK 8 (CA trust store donor)
+        shell: bash
+        run: echo "CACERTS_DONOR=$JAVA_HOME_8_X64/jre/lib/security/cacerts" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 8u112 (release Build-Jdk)
+        id: jdk-release
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: "8.0.112"
+          cache: maven
+
+      - name: Give JDK 8u112 a current CA trust store
+        shell: bash
+        run: |
+          # 8u112's 2016 cacerts cannot validate Maven Central's current chain;
+          # copy the trust store of the runner image's preinstalled current JDK 8.
+          cp "$CACERTS_DONOR" "$JAVA_HOME/jre/lib/security/cacerts"
+          java -version
+
+      - name: Cache Maven ${{ env.MAVEN_VERSION }}
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/seal-tools/maven
+          key: maven-${{ env.MAVEN_VERSION }}-${{ runner.os }}
+
+      - name: Install Maven ${{ env.MAVEN_VERSION }}
+        if: steps.mvn-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/seal-tools/maven
+          curl -fsSL https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz \
+            | tar -xz --strip-components=1 -C ~/seal-tools/maven
+
+      - name: Add Maven to PATH
+        run: echo "$HOME/seal-tools/maven/bin" >> "$GITHUB_PATH"
+
+      - name: Run patched-path transport tests
+        shell: bash
+        run: |
+          set -eo pipefail
+          STOMP="StompTest,StompSslTest,StompNIOSSLTest,StompSslAuthTest,StompAutoSslTest,StompAutoNioSslTest"
+          MQTT="MQTTTest,MQTTNIOSSLTest,MQTTAutoNioSslTest"
+          AMQP="JMSClientSslTest,JMSClientNioPlusSslTest,JMSClientAutoNioPlusSslTest,JMSInteroperabilityTest"
+          TESTS="${{ inputs.test-filter }}"
+          if [ -z "$TESTS" ]; then TESTS="$STOMP,$MQTT,$AMQP,MarshallingSupportTest"; fi
+          mvn $MVN_FLAGS -pl activemq-stomp,activemq-mqtt,activemq-amqp -am -Dtest="$TESTS" -DfailIfNoTests=false clean package
+
+      - name: Test summary
+        if: always()
+        shell: bash
+        run: python3 .github/workflows/seal-test-summary.py activemq-*
