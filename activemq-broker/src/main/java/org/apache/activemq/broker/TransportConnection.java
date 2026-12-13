@@ -20,6 +20,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.net.SocketException;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -163,6 +164,13 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     private TransportConnectionStateRegister connectionStateRegister = new SingleTransportConnectionStateRegister();
     private final ReentrantReadWriteLock serviceLock = new ReentrantReadWriteLock();
     private String duplexNetworkConnectorId;
+    // Outcome of the initial ConnectionInfo handled by this connection, all guarded by
+    // initialConnectionMutex. Listeners run once the outcome is known (first completion wins).
+    private final Object initialConnectionMutex = new Object();
+    private boolean initialConnectionCompleted;
+    private ConnectionId initialConnectionId;
+    private Throwable initialConnectionError;
+    private final List<Runnable> initialConnectionListeners = new ArrayList<>();
 
     /**
      * @param taskRunnerFactory - can be null if you want direct dispatch to the transport
@@ -850,11 +858,16 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
 
         try {
             broker.addConnection(context, info);
+            // Complete with the connectionId if we completed
+            // the broker.addConnection() chain successfully
+            completeInitialConnection(info.getConnectionId(), null);
         } catch (Exception e) {
             synchronized (brokerConnectionStates) {
                 brokerConnectionStates.remove(info.getConnectionId());
             }
             unregisterConnectionState(info.getConnectionId());
+            // complete with the exception
+            completeInitialConnection(null, e);
             LOG.warn("Failed to add Connection {} due to {}", info.getConnectionId(), e);
             if (e instanceof SecurityException) {
                 // close this down - in case the peer of this transport doesn't play nice
@@ -1390,18 +1403,22 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
     }
 
     @Override
-    public Response processBrokerInfo(BrokerInfo info) {
+    public Response processBrokerInfo(BrokerInfo info) throws IOException {
+        // We only expect to get at most one broker info command per connection
+        // Log and throw an IOException to close the connection if we receive more
+        // one because this is a protocol violation
+        if (this.brokerInfo != null) {
+            LOG.warn("Unexpected extra broker info command received: {}", info);
+            throw new IOException("Unexpected extra broker info command received from: " + info.getBrokerId());
+        }
         if (info.isSlaveBroker()) {
             LOG.error(" Slave Brokers are no longer supported - slave trying to attach is: {}", info.getBrokerName());
         } else if (info.isNetworkConnection() && !info.isDuplexConnection()) {
             try {
-                NetworkBridgeConfiguration config = getNetworkConfiguration(info);
-                if (config.isSyncDurableSubs() && protocolVersion.get() >= CommandTypes.PROTOCOL_VERSION_DURABLE_SYNC) {
-                    LOG.debug("SyncDurableSubs is enabled, Sending BrokerSubscriptionInfo");
-                    dispatchSync(NetworkBridgeUtils.getBrokerSubscriptionInfo(this.broker.getBrokerService(), config));
-                }
+                // register durable sync to be sent after ConnectionInfo has been handled
+                registerDurableSync(getNetworkConfiguration(info), info);
             } catch (Exception e) {
-                LOG.error("Failed to respond to network bridge creation from broker {}", info.getBrokerId(), e);
+                LOG.error("Failed to register durable sync for network bridge creation from broker {}", info.getBrokerId(), e);
                 return null;
             }
         } else if (info.isNetworkConnection() && info.isDuplexConnection()) {
@@ -1411,10 +1428,8 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
                 NetworkBridgeConfiguration config = getNetworkConfiguration(info);
                 config.setBrokerName(broker.getBrokerName());
 
-                if (config.isSyncDurableSubs() && protocolVersion.get() >= CommandTypes.PROTOCOL_VERSION_DURABLE_SYNC) {
-                    LOG.debug("SyncDurableSubs is enabled, Sending BrokerSubscriptionInfo");
-                    dispatchSync(NetworkBridgeUtils.getBrokerSubscriptionInfo(this.broker.getBrokerService(), config));
-                }
+                // register durable sync to be sent after ConnectionInfo has been handled
+                registerDurableSync(config, info);
 
                 // check for existing duplex connection hanging about
 
@@ -1468,10 +1483,6 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
                 return null;
             }
         }
-        // We only expect to get one broker info command per connection
-        if (this.brokerInfo != null) {
-            LOG.warn("Unexpected extra broker info command received: {}", info);
-        }
         this.brokerInfo = info;
         networkConnection = true;
         List<TransportConnectionState> connectionStates = listConnectionStates();
@@ -1479,6 +1490,68 @@ public class TransportConnection implements Connection, Task, CommandVisitor {
             cs.getContext().setNetworkConnection(true);
         }
         return null;
+    }
+
+    private void registerDurableSync(final NetworkBridgeConfiguration config, final BrokerInfo info) {
+        if (config.isSyncDurableSubs() && protocolVersion.get() >= CommandTypes.PROTOCOL_VERSION_DURABLE_SYNC) {
+            // this will run when the connection id has been set, or immediately if already set
+            whenInitialConnectionComplete(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (initialConnectionError != null) {
+                            LOG.warn("SyncDurableSubs will be skipped due to error {}",
+                                    initialConnectionError.getMessage());
+                            return;
+                        }
+                        // check connection still registered
+                        if (lookupConnectionState(initialConnectionId) != null) {
+                            LOG.debug("SyncDurableSubs is enabled, Sending BrokerSubscriptionInfo");
+                            dispatchSync(NetworkBridgeUtils.getBrokerSubscriptionInfo(
+                                    broker.getBrokerService(), config));
+                        }
+                    } catch (Exception e) {
+                        LOG.error("Failed to respond to network bridge creation from broker {}",
+                                info.getBrokerId(), e);
+                    }
+                }
+            });
+        }
+    }
+
+    /**
+     * Records the outcome of the initial ConnectionInfo handled by this connection and runs
+     * any registered listeners outside of the lock. Only the first completion is recorded.
+     */
+    private void completeInitialConnection(ConnectionId connectionId, Throwable error) {
+        final List<Runnable> listeners;
+        synchronized (initialConnectionMutex) {
+            if (initialConnectionCompleted) {
+                return;
+            }
+            initialConnectionCompleted = true;
+            initialConnectionId = connectionId;
+            initialConnectionError = error;
+            listeners = new ArrayList<>(initialConnectionListeners);
+            initialConnectionListeners.clear();
+        }
+        for (Runnable listener : listeners) {
+            listener.run();
+        }
+    }
+
+    /**
+     * Runs the listener once the initial ConnectionInfo has been handled (successfully or not),
+     * or immediately if that has already happened.
+     */
+    private void whenInitialConnectionComplete(Runnable listener) {
+        synchronized (initialConnectionMutex) {
+            if (!initialConnectionCompleted) {
+                initialConnectionListeners.add(listener);
+                return;
+            }
+        }
+        listener.run();
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
